@@ -1999,12 +1999,12 @@ fn start(p: &Arc<Pending>, priority: u8) {
 fn wait_or_retire<Q, T>(
     queue: &Mutex<Q>,
     available: &Condvar,
-    mut should_retire: impl FnMut() -> bool,
+    mut should_retire: impl FnMut(&mut Q) -> bool,
     mut pop: impl FnMut(&mut Q) -> Option<T>,
 ) -> Option<T> {
     let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if should_retire() {
+        if should_retire(&mut q) {
             return None;
         }
         if let Some(item) = pop(&mut q) {
@@ -2028,7 +2028,23 @@ fn next(worker: usize, steady: usize, in_play: usize) -> Option<Arc<Pending>> {
     wait_or_retire(
         &QUEUE,
         &AVAILABLE,
-        || leaves_for_phase(worker, steady, in_play, holding_input(), PHASES_DONE.load(Ordering::Acquire)),
+        |queue| {
+            let phases_done = PHASES_DONE.load(Ordering::Acquire);
+            let cap = if phases_done { in_play } else { steady };
+            let candidate = leaves_for_phase(worker, steady, in_play, holding_input(), phases_done);
+            if !candidate
+                || !retirement_keeps_consumer(worker, cap, WORKERS.load(Ordering::Relaxed))
+            {
+                return false;
+            }
+            // Remove the worker and update the live count under the same
+            // queue lock used by every other retirement decision. A partial
+            // spawn failure can leave only high-index workers alive; retain
+            // at least `cap` live consumers regardless of their indices.
+            queue.done(worker);
+            WORKERS.fetch_sub(1, Ordering::Relaxed);
+            true
+        },
         |queue| queue.pop(worker),
     )
 }
@@ -2176,6 +2192,13 @@ fn leaves_for_phase(index: usize, steady: usize, in_play: usize, holding: bool, 
     index >= cap
 }
 
+/// Whether this indexed worker may retire without leaving fewer than `cap`
+/// successfully started workers alive. Successful thread indices can have
+/// gaps when an earlier spawn fails.
+fn retirement_keeps_consumer(index: usize, cap: usize, active: u64) -> bool {
+    index >= cap && active > cap as u64
+}
+
 /// The pipeline workers' stack size, if not the default (2 MiB).
 ///
 /// The host driver compiles on these threads: under Wine, vkd3d-proton's
@@ -2217,8 +2240,6 @@ fn workers() -> bool {
                     loop {
                         let asked = Instant::now();
                         let Some(p) = next(i, steady, in_play) else {
-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         };
                         // A draw asked for it before this worker took it: a
@@ -2993,6 +3014,18 @@ mod tests {
     }
 
     #[test]
+    fn partial_spawn_failure_keeps_a_high_index_in_play_consumer() {
+        // Attempts 0 and 1 failed, leaving only worker 2. Its index is above
+        // the in-play cap, but it must remain as the only live consumer.
+        assert!(!retirement_keeps_consumer(2, 2, 1));
+        // With three later-index workers, one can retire, then the remaining
+        // two stay even though both indices are above the nominal cap.
+        assert!(retirement_keeps_consumer(2, 2, 3));
+        assert!(!retirement_keeps_consumer(3, 2, 2));
+        assert!(!retirement_keeps_consumer(4, 2, 2));
+    }
+
+    #[test]
     fn sleeping_excess_workers_retire_on_phase_done_with_no_subsequent_work() {
         use std::collections::VecDeque;
         use std::sync::{Arc, Barrier, Condvar, Mutex};
@@ -3017,7 +3050,10 @@ mod tests {
                 let claimed = wait_or_retire(
                     &q,
                     &cv,
-                    || sa.load(Ordering::Acquire) || leaves_for_phase(idx, 6, 2, false, pd.load(Ordering::Acquire)),
+                    |_| {
+                        sa.load(Ordering::Acquire)
+                            || leaves_for_phase(idx, 6, 2, false, pd.load(Ordering::Acquire))
+                    },
                     |items| items.pop_front(),
                 );
                 assert_eq!(claimed, None, "no work was queued; worker {idx} must not claim anything");
@@ -3082,7 +3118,10 @@ mod tests {
                 while let Some(item) = wait_or_retire(
                     &q,
                     &cv,
-                    || sa.load(Ordering::Acquire) || leaves_for_phase(idx, 3, 2, h.load(Ordering::Acquire), false),
+                    |_| {
+                        sa.load(Ordering::Acquire)
+                            || leaves_for_phase(idx, 3, 2, h.load(Ordering::Acquire), false)
+                    },
                     |items| items.pop_front(),
                 ) {
                     log.lock().unwrap().push((idx, item));
@@ -3159,7 +3198,10 @@ mod tests {
                 while let Some(item) = wait_or_retire(
                     &q,
                     &cv,
-                    || sa.load(Ordering::Acquire) || leaves_for_phase(idx, 6, 2, false, pd.load(Ordering::Acquire)),
+                    |_| {
+                        sa.load(Ordering::Acquire)
+                            || leaves_for_phase(idx, 6, 2, false, pd.load(Ordering::Acquire))
+                    },
                     |items| items.pop_front(),
                 ) {
                     log.lock().unwrap().push((idx, item));

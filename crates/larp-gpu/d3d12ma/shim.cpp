@@ -1,9 +1,9 @@
 // The layer's use of D3D12 Memory Allocator (D3D12MemAlloc.h, D3D12MemAlloc.cpp: AMD's, v3.3.0, as
 // released; LICENSE.txt, NOTICES.txt), as C functions for `larp_gpu::texheap`.
 //
-// A texture is placed in a piece of a heap of one of three pools of the allocator's: by what the heap
-// may hold (textures that are targets, and those that are not: as the lowest heap tier wants them),
-// and the textures placed on 4 KiB apart from the others (below).
+// A texture is placed in a piece of a heap of the allocator's pools: by what the heap may hold
+// (textures that are targets, and those that are not: as the lowest heap tier wants them), by its
+// lifetime (where enabled), and the textures placed on 4 KiB apart from the others (below).
 // The pools have a fixed heap size. That is what keeps the allocator's own budget rule out: in its
 // default pools, and in a pool that sizes its heaps itself, an allocation made while the process is
 // over the system's budget gets a heap of its own before the heaps there are looked at
@@ -28,10 +28,13 @@ static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f
 
 struct Heaps {
     D3D12MA::Allocator* allocator;
+    bool separate_transient;
     // [0] permanent/loaded non-RT/DS textures (`perm_block`)
     // [1] RT/DS textures (`perm_block`)
-    // [2] 4 KiB small-aligned textures <=128 KiB (`transient_block`)
-    // [3] transient streamed mip non-RT/DS textures (`transient_block`)
+    // [2] 4 KiB small-aligned textures <=128 KiB (transient tier when enabled,
+    //     otherwise `perm_block` to preserve the original allocator layout)
+    // [3] transient streamed mip non-RT/DS textures (`transient_block`; unused
+    //     when separate_transient is false)
     D3D12MA::Pool* pools[4];
     UINT64 block_sizes[4];
 };
@@ -42,7 +45,7 @@ static D3D12_HEAP_FLAGS holds(int target) {
 
 // The allocator and its 4 tiered, lifetime-segregated pools.
 extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 perm_block,
-                                       UINT64 transient_block, Heaps** heaps) {
+                                       UINT64 transient_block, int separate_transient, Heaps** heaps) {
     *heaps = nullptr;
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
@@ -50,9 +53,10 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     // A heap is not zeroed at its making: a piece holds what the texture before it held anyway.
     desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
     Heaps made = {};
+    made.separate_transient = separate_transient != 0;
     made.block_sizes[0] = perm_block;
     made.block_sizes[1] = perm_block;
-    made.block_sizes[2] = transient_block;
+    made.block_sizes[2] = made.separate_transient ? transient_block : perm_block;
     made.block_sizes[3] = transient_block;
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
     for (int i = 0; SUCCEEDED(hr) && i < 4; ++i) {
@@ -119,7 +123,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     *texture = nullptr;
     *how = 0;
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
-    const int pool_idx = on_small ? 2 : (target ? 1 : (transient ? 3 : 0));
+    const int pool_idx = on_small ? 2 : (target ? 1 : (transient && heaps->separate_transient ? 3 : 0));
     const UINT64 pool_block = heaps->block_sizes[pool_idx];
     D3D12MA::Allocation* piece = nullptr;
     HRESULT hr;

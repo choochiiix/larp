@@ -53,6 +53,7 @@ unsafe extern "C" {
         adapter: *mut c_void,
         perm_block: u64,
         transient_block: u64,
+        separate_transient: i32,
         heaps: *mut *mut c_void,
     ) -> HRESULT;
     fn larp_d3d12ma_texture(
@@ -148,11 +149,29 @@ pub(crate) fn choose_block_sizes(
     }
 }
 
+/// Preserve the pre-#3830 allocator layout on Wine/Proton, where the smaller
+/// transient heap tier has caused NVIDIA Xid 13 faults. Native Windows keeps
+/// the adaptive transient pools and their finer reclamation.
+fn allocator_config(
+    dedicated_vram: Option<u64>,
+    card_budget: Option<u64>,
+    uma: Option<bool>,
+    on_wine: bool,
+) -> (u64, u64, bool) {
+    if on_wine {
+        (LARGE_VRAM_BLOCK, LARGE_VRAM_BLOCK, false)
+    } else {
+        let (perm_block, transient_block) = choose_block_sizes(dedicated_vram, card_budget, uma);
+        (perm_block, transient_block, true)
+    }
+}
+
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator {
     ptr: *mut c_void,
     perm_block: u64,
     transient_block: u64,
+    separate_transient: bool,
 }
 // SAFETY: D3D12 Memory Allocator's allocator is made for use from any
 // thread (its own locks).
@@ -178,11 +197,23 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let dedicated = adapter.GetDesc().ok().map(|d| d.DedicatedVideoMemory as u64);
-                    let (perm_block, transient_block) = choose_block_sizes(dedicated, crate::cardmem::asked(), uma);
+                    let on_wine = crate::host::on_wine();
+                    let (perm_block, transient_block, separate_transient) =
+                        allocator_config(dedicated, crate::cardmem::asked(), uma, on_wine);
                     let mut ptr = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), perm_block, transient_block, &mut ptr)
-                        .ok()?;
-                    Ok((Allocator { ptr, perm_block, transient_block }, dedicated))
+                    larp_d3d12ma_create(
+                        host.device.as_raw(),
+                        adapter.as_raw(),
+                        perm_block,
+                        transient_block,
+                        i32::from(separate_transient),
+                        &mut ptr,
+                    )
+                    .ok()?;
+                    Ok((
+                        Allocator { ptr, perm_block, transient_block, separate_transient },
+                        dedicated,
+                    ))
                 })()
             };
             match made {
@@ -190,7 +221,8 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         uma = uma.map_or("unknown", |u| if u { "true" } else { "false" }),
                         dedicated_mb = dedicated.map_or(0, |v| v >> 20),
-                        "placed textures: 4-pool tiered D3D12MA ({} MB permanent/RT, {} MB transient mip & 4 KiB), a \
+                        separate_transient = allocator.separate_transient,
+                        "placed textures: tiered D3D12MA ({} MB permanent/RT, {} MB transient mip & 4 KiB), a \
                          heap made while the card's budget allows",
                         allocator.perm_block >> 20,
                         allocator.transient_block >> 20
@@ -297,8 +329,19 @@ mod block_size_tests {
     use windows::core::HRESULT;
 
     use super::{
-        LARGE_VRAM_BLOCK, SMALL_VRAM_PERM_BLOCK, SMALL_VRAM_TRANSIENT_BLOCK, choose_block_sizes, decode_uma_architecture,
+        LARGE_VRAM_BLOCK, SMALL_VRAM_PERM_BLOCK, SMALL_VRAM_TRANSIENT_BLOCK, allocator_config,
+        choose_block_sizes, decode_uma_architecture,
     };
+
+    #[test]
+    fn wine_keeps_the_original_shared_64m_pool_layout() {
+        let large = (LARGE_VRAM_BLOCK, LARGE_VRAM_BLOCK, false);
+        assert_eq!(allocator_config(Some(8 << 30), None, Some(false), true), large);
+        assert_eq!(
+            allocator_config(Some(8 << 30), None, Some(false), false),
+            (SMALL_VRAM_PERM_BLOCK, SMALL_VRAM_TRANSIENT_BLOCK, true)
+        );
+    }
 
     #[test]
     fn discrete_selects_smaller_blocks_at_or_below_10g_and_preserves_64m_above_10g() {
