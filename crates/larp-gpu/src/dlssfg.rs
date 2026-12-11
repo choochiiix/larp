@@ -1512,7 +1512,9 @@ impl Drop for Presenting {
 }
 
 /// Called on the graphics submission thread right after a batch of `n_lists`
-/// command lists has been sent to `GRAPHICS` (with no `Host` lock held).
+/// command lists has been sent to `GRAPHICS`. The submission mutex may be held;
+/// this path takes only the presenting and graphics-queue locks and never
+/// reacquires the submission mutex.
 /// When `LARP_FG_MIDFRAME` is active and `Kept(N)` is still waiting while Frame N+1
 /// crosses the self-calibrated GPU-work midpoint, injects `Kept(N)` directly
 /// onto `GRAPHICS` so `Gen(N) -> Kept(N)` and `Kept(N) -> Gen(N+1)` split the
